@@ -6,6 +6,7 @@ import { RpcError } from '../../utils/rpc.js';
 import { queueNotificationEmails } from '../notifications/notifications.emails.js';
 import { deliverApprovalRequests } from '../notifications/notifications.mailer.js';
 import { zonedWallClock } from '../audit/audit.time.js';
+import { weeklyHoursFor } from '../payroll/pay.service.js';
 import * as repository from './timesheets.repository.js';
 import {
   activityLogCode,
@@ -1111,7 +1112,7 @@ export async function exportTimesheetById(
     throw ApiError.notFound('La asignacion del timesheet no existe');
   }
 
-  const [dayGroups, approvals, holidays, submission] = await Promise.all([
+  const [dayGroups, approvals, holidays, submission, weeklyHours] = await Promise.all([
     Promise.all((costs?.timesheetIds ?? [record.id]).map((id) => repository.findDays(id))),
     repository.findApprovals(record.id, record.cycle_no),
     repository.findHolidaysInRange({
@@ -1120,6 +1121,7 @@ export async function exportTimesheetById(
       to: costs?.periodEnd ?? record.week_end_date,
     }),
     repository.findLastSubmission(record.id, record.cycle_no),
+    weeklyHoursFor(assignment.country_code, costs?.periodStart ?? record.week_start_date),
   ]);
   const days = dayGroups.flat();
   const submittedAt = submission?.occurred_at ?? record.submitted_at;
@@ -1153,6 +1155,7 @@ export async function exportTimesheetById(
           }
         : null,
       dailyHours: Number(assignment.daily_hours),
+      weeklyHours,
       periodStart: costs?.periodStart ?? record.week_start_date,
       periodEnd: costs?.periodEnd ?? record.week_end_date,
       rows: costs

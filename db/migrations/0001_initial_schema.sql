@@ -542,6 +542,29 @@ create table if not exists public."PAYROLL_COUNTRY_RULES" (
   )
 );
 
+create table if not exists public."PAYROLL_WEEKLY_HOURS" (
+  id             bigint        generated always as identity primary key,
+  country_code   char(2)       not null,
+  effective_from date          not null,
+  weekly_hours   numeric(5, 2) not null,
+  created_by     bigint        references public."USERS"(id) on delete set null,
+  created_at     timestamp     not null default now(),
+  constraint "chk_PAYROLL_WEEKLY_HOURS_country_code" check (country_code ~ '^[A-Z]{2}$'),
+  constraint "chk_PAYROLL_WEEKLY_HOURS_weekly_hours" check (weekly_hours between 1 and 168)
+);
+
+create unique index if not exists "idx_PAYROLL_WEEKLY_HOURS_country_code_effective_from"
+  on public."PAYROLL_WEEKLY_HOURS" (country_code, effective_from);
+
+create table if not exists public."PAYROLL_LEGAL_WEEKLY_HOURS" (
+  country_code   char(2)       not null,
+  effective_from date          not null,
+  weekly_hours   numeric(5, 2) not null,
+  primary key (country_code, effective_from),
+  constraint "chk_PAYROLL_LEGAL_WEEKLY_HOURS_country_code" check (country_code ~ '^[A-Z]{2}$'),
+  constraint "chk_PAYROLL_LEGAL_WEEKLY_HOURS_weekly_hours" check (weekly_hours between 1 and 168)
+);
+
 create or replace function public.fn_set_updated_at() returns trigger
 language plpgsql as $$
 begin
@@ -2666,6 +2689,15 @@ begin
       'entityLabel', v_row ->> 'country_code'
     );
 
+  elsif tg_table_name = 'PAYROLL_WEEKLY_HOURS' then
+    v_changes := public.fn_opt_log_diff(v_old, v_new, v_ignore);
+    v_entry := jsonb_build_object(
+      'category', 'PAYROLL',
+      'entityType', 'PAYROLL_RULE',
+      'entityId', v_row ->> 'id',
+      'entityLabel', (v_row ->> 'country_code') || ' · ' || (v_row ->> 'effective_from')
+    );
+
   elsif tg_table_name = 'TIMESHEET_PAY' then
     if tg_op <> 'INSERT' then
       return null;
@@ -2880,7 +2912,7 @@ begin
   foreach v_table in array array[
     'USERS', 'USER_PERMISSIONS', 'USER_TOKENS', 'COMPANIES', 'CLIENTS', 'PROJECTS',
     'PROJECT_ASSIGNMENTS', 'ASSIGNMENT_RATE_CHANGES', 'HOLIDAYS', 'PAYROLL_COUNTRY_RULES',
-    'TIMESHEET_PAY', 'PAYMENT_BATCHES', 'PAYMENTS', 'TIMESHEET_ATTACHMENTS',
+    'PAYROLL_WEEKLY_HOURS', 'TIMESHEET_PAY', 'PAYMENT_BATCHES', 'PAYMENTS', 'TIMESHEET_ATTACHMENTS',
     'APPROVAL_ATTACHMENTS', 'NOTIFICATIONS', 'APPROVAL_REQUESTS'
   ]
   loop
@@ -3088,6 +3120,8 @@ alter table public."PAYMENTS"               enable row level security;
 alter table public."USER_PERMISSIONS"       enable row level security;
 alter table public."HOLIDAYS"               enable row level security;
 alter table public."PAYROLL_COUNTRY_RULES"  enable row level security;
+alter table public."PAYROLL_WEEKLY_HOURS"   enable row level security;
+alter table public."PAYROLL_LEGAL_WEEKLY_HOURS" enable row level security;
 alter table public."OPT_LOG"                enable row level security;
 
 insert into public."ROLES" (code, name) values
@@ -3128,6 +3162,14 @@ insert into public."PAYROLL_COUNTRY_RULES" (
   weekly_double_overtime_hours, holiday_multiplier, sunday_multiplier
 ) values ('MX', 2, 3, 9, 3, 1.25)
 on conflict (country_code) do nothing;
+
+insert into public."PAYROLL_LEGAL_WEEKLY_HOURS" (country_code, effective_from, weekly_hours) values
+  ('MX', '1970-01-01', 48),
+  ('MX', '2027-01-01', 46),
+  ('MX', '2028-01-01', 44),
+  ('MX', '2029-01-01', 42),
+  ('MX', '2030-01-01', 40)
+on conflict (country_code, effective_from) do nothing;
 
 do $$
 begin
@@ -3206,6 +3248,7 @@ begin
     when 'PROJECT_APPROVAL_STEPS' then 'Flujos de aprobación'
     when 'HOLIDAYS'               then 'Días festivos'
     when 'PAYROLL_COUNTRY_RULES'  then 'Reglas de nómina'
+    when 'PAYROLL_WEEKLY_HOURS'   then 'Horas normales por semana'
     when 'TIMESHEETS'             then 'Timesheets'
     when 'TIMESHEET_APPROVALS'    then 'Aprobaciones de timesheets'
     when 'TIMESHEET_PAY'          then 'Pagos calculados'
@@ -3236,7 +3279,7 @@ begin
   foreach v_table in array array[
     'USERS', 'USER_PERMISSIONS', 'COMPANIES', 'CLIENTS', 'PROJECTS', 'PROJECT_ASSIGNMENTS',
     'ASSIGNMENT_RATE_CHANGES', 'PROJECT_APPROVAL_STEPS', 'HOLIDAYS', 'PAYROLL_COUNTRY_RULES',
-    'TIMESHEETS', 'TIMESHEET_APPROVALS', 'TIMESHEET_PAY', 'PAYMENT_BATCHES', 'PAYMENTS',
+    'PAYROLL_WEEKLY_HOURS', 'TIMESHEETS', 'TIMESHEET_APPROVALS', 'TIMESHEET_PAY', 'PAYMENT_BATCHES', 'PAYMENTS',
     'TIMESHEET_ATTACHMENTS', 'APPROVAL_ATTACHMENTS', 'APPROVAL_REQUESTS'
   ]
   loop

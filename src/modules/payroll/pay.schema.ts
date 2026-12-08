@@ -87,6 +87,27 @@ export const payrollRulesSchema = z.object({
 
 export type PayrollRulesInput = z.infer<typeof payrollRulesSchema>;
 
+export const createWeeklyHoursSchema = z.object({
+  effectiveFrom: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, 'La fecha debe tener el formato YYYY-MM-DD')
+    .refine(
+      (value) => !Number.isNaN(Date.parse(`${value}T00:00:00.000Z`)),
+      'La fecha no es valida',
+    ),
+  weeklyHours: z
+    .number({ message: 'Las horas por semana deben ser numericas' })
+    .min(1, 'Las horas por semana deben ser al menos 1')
+    .max(168, 'Las horas por semana no pueden exceder 168')
+    .refine(twoDecimals, 'Las horas por semana admiten como maximo 2 decimales'),
+});
+
+export type CreateWeeklyHoursInput = z.infer<typeof createWeeklyHoursSchema>;
+
+export const weeklyHoursParamSchema = countryParamSchema.extend({
+  weeklyHoursId: z.coerce.number().int().positive('El id debe ser mayor que cero'),
+});
+
 export const listPayAssignmentsQuerySchema = z.object({
   page: z.coerce.number().int().min(1, 'La pagina debe ser mayor que cero').default(1),
   pageSize: z.coerce

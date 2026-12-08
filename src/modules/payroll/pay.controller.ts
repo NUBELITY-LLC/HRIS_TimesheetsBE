@@ -8,6 +8,7 @@ import * as projectsRepository from '../projects/projects.repository.js';
 import * as projectsService from '../projects/projects.service.js';
 import type { CreateRateChangeInput } from '../projects/projects.schema.js';
 import type {
+  CreateWeeklyHoursInput,
   ListPayAssignmentsQuery,
   PayrollRulesInput,
   UpdatePayTermsInput,
@@ -33,6 +34,34 @@ export async function saveRules(req: Request, res: Response): Promise<void> {
   const rules = await payService.savePayrollRules(
     countryOf(req),
     req.body as PayrollRulesInput,
+    req.user.id,
+  );
+
+  ok(res, { rules });
+}
+
+export async function addWeeklyHours(req: Request, res: Response): Promise<void> {
+  if (!req.user) {
+    throw ApiError.unauthorized();
+  }
+
+  const rules = await payService.addWeeklyHours(
+    countryOf(req),
+    req.body as CreateWeeklyHoursInput,
+    req.user.id,
+  );
+
+  ok(res, { rules }, 201);
+}
+
+export async function removeWeeklyHours(req: Request, res: Response): Promise<void> {
+  if (!req.user) {
+    throw ApiError.unauthorized();
+  }
+
+  const rules = await payService.removeWeeklyHours(
+    countryOf(req),
+    Number(req.params.weeklyHoursId),
     req.user.id,
   );
 

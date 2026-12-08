@@ -39,6 +39,30 @@ export const DEFAULT_PAYROLL_RULES: PayrollRules = {
   sundayMultiplier: 1,
 };
 
+export const DEFAULT_WEEKLY_HOURS = 40;
+
+export type WeeklyHoursChange = {
+  effectiveFrom: string;
+  weeklyHours: number;
+};
+
+function changeOn(changes: WeeklyHoursChange[], isoDate: string): WeeklyHoursChange | undefined {
+  return changes
+    .filter((candidate) => candidate.effectiveFrom <= isoDate)
+    .sort((left, right) => right.effectiveFrom.localeCompare(left.effectiveFrom))[0];
+}
+
+export function weeklyHoursOn(changes: WeeklyHoursChange[], isoDate: string): number {
+  return changeOn(changes, isoDate)?.weeklyHours ?? DEFAULT_WEEKLY_HOURS;
+}
+
+export function legalWeeklyHoursOn(
+  legalChanges: WeeklyHoursChange[],
+  isoDate: string,
+): number | null {
+  return changeOn(legalChanges, isoDate)?.weeklyHours ?? null;
+}
+
 export type RateChange = {
   effectiveFrom: string;
   payRate: number;
@@ -84,6 +108,7 @@ export type DayPay = {
 export type PayBreakdown = {
   contractType: ContractType;
   countryCode: CountryCode;
+  weeklyHours?: number;
   hourlyRate: number;
   rates: RatePeriodSpan[];
   minutes: number;
@@ -94,6 +119,8 @@ export type PayBreakdown = {
 };
 
 type Portion = { bucket: PayBucket; minutes: number; multiplier: number };
+
+type WeekTally = { regularLimit: number; regularUsed: number; overtimeUsed: number };
 
 function cents(value: number): number {
   return Math.round((value + Number.EPSILON) * 100) / 100;
@@ -142,14 +169,25 @@ function holidayPortions(day: PayDayInput, multiplier: number): Portion[] {
   ];
 }
 
+function regularMinutes(day: PayDayInput, terms: PayTerms, week: WeekTally): number {
+  const regular = Math.min(
+    day.minutes,
+    terms.dailyHours * 60,
+    Math.max(0, week.regularLimit - week.regularUsed),
+  );
+  week.regularUsed += regular;
+  return regular;
+}
+
 function contractorPortions(
   day: PayDayInput,
   terms: PayTerms,
   holidays: ReadonlySet<string>,
+  week: WeekTally,
 ): Portion[] {
   if (holidays.has(day.date)) return holidayPortions(day, terms.holidayMultiplier);
 
-  const regular = Math.min(day.minutes, terms.dailyHours * 60);
+  const regular = regularMinutes(day, terms, week);
 
   return [
     { bucket: 'REGULAR', minutes: regular, multiplier: 1 },
@@ -166,20 +204,20 @@ function payrollPortions(
   terms: PayTerms,
   rules: PayrollRules,
   holidays: ReadonlySet<string>,
-  overtimeUsed: { minutes: number },
+  week: WeekTally,
 ): Portion[] {
   if (holidays.has(day.date)) return holidayPortions(day, rules.holidayMultiplier);
 
-  const regular = Math.min(day.minutes, terms.dailyHours * 60);
+  const regular = regularMinutes(day, terms, week);
   const extra = day.minutes - regular;
   const doubleAvailable = Math.max(
     0,
     rules.weeklyDoubleOvertimeHours === null
       ? Number.POSITIVE_INFINITY
-      : rules.weeklyDoubleOvertimeHours * 60 - overtimeUsed.minutes,
+      : rules.weeklyDoubleOvertimeHours * 60 - week.overtimeUsed,
   );
   const double = Math.min(extra, doubleAvailable);
-  overtimeUsed.minutes += extra;
+  week.overtimeUsed += extra;
 
   const sunday = isSunday(day.date) && rules.sundayMultiplier !== 1;
 
@@ -244,9 +282,11 @@ export function computePay(params: {
   days: PayDayInput[];
   holidays: ReadonlySet<string>;
   payrollRules?: PayrollRules;
+  weeklyHours?: number;
 }): PayBreakdown {
   const { terms, holidays } = params;
-  const overtimeUsed = { minutes: 0 };
+  const weeklyHours = params.weeklyHours ?? DEFAULT_WEEKLY_HOURS;
+  const week: WeekTally = { regularLimit: weeklyHours * 60, regularUsed: 0, overtimeUsed: 0 };
 
   const days = [...params.days]
     .filter((day) => day.minutes > 0)
@@ -260,9 +300,9 @@ export function computePay(params: {
               terms,
               params.payrollRules ?? DEFAULT_PAYROLL_RULES,
               holidays,
-              overtimeUsed,
+              week,
             )
-          : contractorPortions(day, terms, holidays);
+          : contractorPortions(day, terms, holidays, week);
 
       const lines = portions
         .filter((portion) => portion.minutes > 0)
@@ -289,6 +329,7 @@ export function computePay(params: {
   return {
     contractType: terms.contractType,
     countryCode: terms.countryCode,
+    weeklyHours,
     hourlyRate: lastDay ? lastDay.hourlyRate : hourlyRateFor(terms),
     rates,
     minutes,

@@ -293,3 +293,97 @@ export async function deleteRateChange(id: number, assignmentId: number): Promis
 
   return (data ?? []).length > 0;
 }
+
+export type WeeklyHoursRecord = {
+  id: number;
+  country_code: string;
+  effective_from: string;
+  weekly_hours: number;
+  created_at: string;
+};
+
+const WEEKLY_HOURS_COLUMNS = 'id, country_code, effective_from, weekly_hours, created_at';
+
+export async function findWeeklyHours(countryCodes?: string[]): Promise<WeeklyHoursRecord[]> {
+  let query = supabase.from('PAYROLL_WEEKLY_HOURS').select(WEEKLY_HOURS_COLUMNS);
+
+  if (countryCodes) {
+    if (!countryCodes.length) return [];
+    query = query.in('country_code', countryCodes);
+  }
+
+  const { data, error } = await query
+    .order('country_code', { ascending: true })
+    .order('effective_from', { ascending: true });
+
+  if (error) fail('findWeeklyHours', error);
+
+  return (data ?? []) as unknown as WeeklyHoursRecord[];
+}
+
+export async function insertWeeklyHours(row: {
+  country_code: string;
+  effective_from: string;
+  weekly_hours: number;
+  created_by: number;
+}): Promise<WeeklyHoursRecord> {
+  const { data, error } = await supabase
+    .from('PAYROLL_WEEKLY_HOURS')
+    .insert(row)
+    .select(WEEKLY_HOURS_COLUMNS)
+    .single();
+
+  if (error) {
+    if ((error as { code?: string }).code === '23505') {
+      throw new ApiError(
+        409,
+        'Ya existe un limite de horas con esa fecha para el pais',
+        'WEEKLY_HOURS_DUPLICATED',
+        { field: 'effectiveFrom' },
+      );
+    }
+    fail('insertWeeklyHours', error);
+  }
+
+  return data as unknown as WeeklyHoursRecord;
+}
+
+export async function deleteWeeklyHours(id: number, countryCode: string): Promise<boolean> {
+  const { data, error } = await supabase
+    .from('PAYROLL_WEEKLY_HOURS')
+    .delete()
+    .eq('id', id)
+    .eq('country_code', countryCode)
+    .select('id');
+
+  if (error) fail('deleteWeeklyHours', error);
+
+  return (data ?? []).length > 0;
+}
+
+export type LegalWeeklyHoursRecord = {
+  country_code: string;
+  effective_from: string;
+  weekly_hours: number;
+};
+
+export async function findLegalWeeklyHours(
+  countryCodes?: string[],
+): Promise<LegalWeeklyHoursRecord[]> {
+  let query = supabase
+    .from('PAYROLL_LEGAL_WEEKLY_HOURS')
+    .select('country_code, effective_from, weekly_hours');
+
+  if (countryCodes) {
+    if (!countryCodes.length) return [];
+    query = query.in('country_code', countryCodes);
+  }
+
+  const { data, error } = await query
+    .order('country_code', { ascending: true })
+    .order('effective_from', { ascending: true });
+
+  if (error) fail('findLegalWeeklyHours', error);
+
+  return (data ?? []) as unknown as LegalWeeklyHoursRecord[];
+}
