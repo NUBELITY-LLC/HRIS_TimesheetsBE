@@ -42,6 +42,7 @@ export type ActivityLog = {
   projectName: string;
   submission?: ActivityLogSubmission | null;
   dailyHours: number;
+  weeklyHours: number;
   periodStart: string;
   periodEnd: string;
   rows: ActivityLogRow[];
@@ -238,7 +239,7 @@ function periodTitle(log: ActivityLog): string {
 }
 
 function workdayLabel(log: ActivityLog): string {
-  return `${log.dailyHours * 5} hours per week | ${log.dailyHours} hours per day`;
+  return `${log.weeklyHours} hours per week | ${log.dailyHours} hours per day`;
 }
 
 function totalHours(log: ActivityLog): number {

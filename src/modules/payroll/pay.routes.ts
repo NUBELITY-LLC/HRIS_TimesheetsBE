@@ -7,10 +7,12 @@ import * as payController from './pay.controller.js';
 import {
   assignmentIdParamSchema,
   countryParamSchema,
+  createWeeklyHoursSchema,
   listPayAssignmentsQuerySchema,
   payrollRulesSchema,
   rateChangeParamSchema,
   updatePayTermsSchema,
+  weeklyHoursParamSchema,
 } from './pay.schema.js';
 import { createRateChangeSchema } from '../projects/projects.schema.js';
 
@@ -34,6 +36,18 @@ payrollRouter.put(
   '/rules/:countryCode',
   validate({ params: countryParamSchema, body: payrollRulesSchema }),
   asyncHandler(payController.saveRules),
+);
+
+payrollRouter.post(
+  '/rules/:countryCode/weekly-hours',
+  validate({ params: countryParamSchema, body: createWeeklyHoursSchema }),
+  asyncHandler(payController.addWeeklyHours),
+);
+
+payrollRouter.delete(
+  '/rules/:countryCode/weekly-hours/:weeklyHoursId',
+  validate({ params: weeklyHoursParamSchema }),
+  asyncHandler(payController.removeWeeklyHours),
 );
 
 payrollRouter.get(

@@ -3,6 +3,7 @@ import { ApiError } from '../../utils/ApiError.js';
 import { COUNTRY_CODES, type CountryCode } from '../../utils/countries.js';
 import { DEFAULT_RATE_PERIOD, RATE_PERIODS, type RatePeriod } from '../../utils/assignments.js';
 import { hoursToMinutes } from '../timesheets/timesheets.rules.js';
+import { AUDIT_TIME_ZONE } from '../audit/audit.time.js';
 import * as repository from './pay.repository.js';
 import {
   computePay,
@@ -10,14 +11,18 @@ import {
   DEFAULT_PAY_TERMS,
   DEFAULT_PAYROLL_RULES,
   hourlyRateFor,
+  legalWeeklyHoursOn,
   rateOn,
+  weeklyHoursOn,
   type ContractType,
   type PayBreakdown,
   type PayrollRules,
   type PayTerms,
+  type WeeklyHoursChange,
 } from './pay.rules.js';
 import {
   toPayTermsColumns,
+  type CreateWeeklyHoursInput,
   type ListPayAssignmentsQuery,
   type PayrollRulesInput,
   type UpdatePayTermsInput,
@@ -32,11 +37,30 @@ export type PayTermsView = {
   holidayMultiplier: number;
 };
 
+export type WeeklyHoursView = {
+  id: number;
+  effectiveFrom: string;
+  weeklyHours: number;
+};
+
 export type PayrollRulesView = PayrollRules & {
   countryCode: string;
   configured: boolean;
   updatedAt: string | null;
+  weeklyHours: WeeklyHoursView[];
+  legalWeeklyHours: WeeklyHoursChange[];
 };
+
+const todayFormatter = new Intl.DateTimeFormat('en-CA', {
+  timeZone: AUDIT_TIME_ZONE,
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
+function todayInAppZone(): string {
+  return todayFormatter.format(new Date());
+}
 
 function oneOf<T extends string>(values: readonly T[], value: string, fallback: T): T {
   return (values as readonly string[]).includes(value) ? (value as T) : fallback;
@@ -91,26 +115,130 @@ function toPayrollRules(record: repository.PayrollRulesRecord): PayrollRules {
   };
 }
 
+function toWeeklyHoursView(record: repository.WeeklyHoursRecord): WeeklyHoursView {
+  return {
+    id: record.id,
+    effectiveFrom: record.effective_from,
+    weeklyHours: Number(record.weekly_hours),
+  };
+}
+
+function toWeeklyHoursChanges(
+  rows: { country_code: string; effective_from: string; weekly_hours: number }[],
+  countryCode: string,
+): WeeklyHoursChange[] {
+  return rows
+    .filter((row) => row.country_code === countryCode)
+    .map((row) => ({ effectiveFrom: row.effective_from, weeklyHours: Number(row.weekly_hours) }));
+}
+
 function toPayrollRulesView(
   countryCode: string,
   record: repository.PayrollRulesRecord | undefined,
+  weeklyHours: repository.WeeklyHoursRecord[],
+  legal: repository.LegalWeeklyHoursRecord[],
 ): PayrollRulesView {
   return {
     countryCode,
     configured: Boolean(record),
     updatedAt: record?.updated_at ?? null,
     ...(record ? toPayrollRules(record) : DEFAULT_PAYROLL_RULES),
+    weeklyHours: weeklyHours
+      .filter((row) => row.country_code === countryCode)
+      .map(toWeeklyHoursView),
+    legalWeeklyHours: toWeeklyHoursChanges(legal, countryCode),
   };
 }
 
 export async function listPayrollRules(): Promise<PayrollRulesView[]> {
-  const records = await repository.findPayrollRules();
-  return records.map((record) => toPayrollRulesView(record.country_code, record));
+  const [records, weeklyHours, legal] = await Promise.all([
+    repository.findPayrollRules(),
+    repository.findWeeklyHours(),
+    repository.findLegalWeeklyHours(),
+  ]);
+  return records.map((record) =>
+    toPayrollRulesView(record.country_code, record, weeklyHours, legal),
+  );
 }
 
 export async function getPayrollRules(countryCode: CountryCode): Promise<PayrollRulesView> {
-  const [record] = await repository.findPayrollRules([countryCode]);
-  return toPayrollRulesView(countryCode, record);
+  const [[record], weeklyHours, legal] = await Promise.all([
+    repository.findPayrollRules([countryCode]),
+    repository.findWeeklyHours([countryCode]),
+    repository.findLegalWeeklyHours([countryCode]),
+  ]);
+  return toPayrollRulesView(countryCode, record, weeklyHours, legal);
+}
+
+export async function addWeeklyHours(
+  countryCode: CountryCode,
+  input: CreateWeeklyHoursInput,
+  actorId: number,
+): Promise<PayrollRulesView> {
+  if (input.effectiveFrom <= todayInAppZone()) {
+    throw new ApiError(
+      422,
+      'El limite de horas debe iniciar en una fecha futura',
+      'WEEKLY_HOURS_NOT_FUTURE',
+      { field: 'effectiveFrom' },
+    );
+  }
+
+  const legal = await repository.findLegalWeeklyHours([countryCode]);
+  const legalMax = legalWeeklyHoursOn(
+    toWeeklyHoursChanges(legal, countryCode),
+    input.effectiveFrom,
+  );
+
+  if (legalMax !== null && input.weeklyHours > legalMax) {
+    throw new ApiError(
+      422,
+      'El limite de horas supera el tope legal para esa fecha',
+      'WEEKLY_HOURS_ABOVE_LEGAL',
+      { field: 'weeklyHours', max: legalMax },
+    );
+  }
+
+  await repository.insertWeeklyHours({
+    country_code: countryCode,
+    effective_from: input.effectiveFrom,
+    weekly_hours: input.weeklyHours,
+    created_by: actorId,
+  });
+
+  logger.info(
+    { countryCode, effectiveFrom: input.effectiveFrom, createdBy: actorId },
+    'Limite de horas por semana programado',
+  );
+
+  return getPayrollRules(countryCode);
+}
+
+export async function removeWeeklyHours(
+  countryCode: CountryCode,
+  weeklyHoursId: number,
+  actorId: number,
+): Promise<PayrollRulesView> {
+  const changes = await repository.findWeeklyHours([countryCode]);
+  const change = changes.find((candidate) => candidate.id === weeklyHoursId);
+
+  if (!change) {
+    throw ApiError.notFound('El limite de horas no existe en este pais');
+  }
+
+  if (change.effective_from <= todayInAppZone()) {
+    throw new ApiError(
+      409,
+      'Solo se pueden eliminar limites que aun no inician',
+      'WEEKLY_HOURS_IN_EFFECT',
+    );
+  }
+
+  await repository.deleteWeeklyHours(weeklyHoursId, countryCode);
+
+  logger.info({ countryCode, weeklyHoursId, removedBy: actorId }, 'Limite de horas por semana eliminado');
+
+  return getPayrollRules(countryCode);
 }
 
 export async function savePayrollRules(
@@ -130,7 +258,12 @@ export async function savePayrollRules(
 
   logger.info({ countryCode, updatedBy: actorId }, 'Reglas de nomina actualizadas');
 
-  return toPayrollRulesView(countryCode, record);
+  const [weeklyHours, legal] = await Promise.all([
+    repository.findWeeklyHours([countryCode]),
+    repository.findLegalWeeklyHours([countryCode]),
+  ]);
+
+  return toPayrollRulesView(countryCode, record, weeklyHours, legal);
 }
 
 function dateBounds(records: repository.TimesheetPayRecord[]): { from: string; to: string } {
@@ -177,6 +310,26 @@ async function payrollRulesByCountry(
   return new Map(rows.map((row) => [row.country_code, toPayrollRules(row)]));
 }
 
+async function weeklyHoursByCountry(
+  countryCodes: string[],
+): Promise<Map<string, WeeklyHoursChange[]>> {
+  const rows = await repository.findWeeklyHours(countryCodes);
+  const changes = new Map<string, WeeklyHoursChange[]>();
+
+  for (const row of rows) {
+    const list = changes.get(row.country_code) ?? [];
+    list.push({ effectiveFrom: row.effective_from, weeklyHours: Number(row.weekly_hours) });
+    changes.set(row.country_code, list);
+  }
+
+  return changes;
+}
+
+export async function weeklyHoursFor(countryCode: string, isoDate: string): Promise<number> {
+  const changes = await weeklyHoursByCountry([countryCode]);
+  return weeklyHoursOn(changes.get(countryCode) ?? [], isoDate);
+}
+
 const FROZEN_STATUSES = ['APPROVED', 'CLOSED', 'PAID'];
 
 export async function payForTimesheets(ids: number[]): Promise<Map<number, PayBreakdown>> {
@@ -202,9 +355,10 @@ export async function payForTimesheets(ids: number[]): Promise<Map<number, PayBr
     ),
   ];
 
-  const [holidays, rules] = await Promise.all([
+  const [holidays, rules, weeklyHours] = await Promise.all([
     holidaySets(records, countryCodes),
     payrollRulesByCountry(records),
+    weeklyHoursByCountry(countryCodes),
   ]);
 
   for (const record of records) {
@@ -225,6 +379,7 @@ export async function payForTimesheets(ids: number[]): Promise<Map<number, PayBr
         })),
         holidays: holidays.get(countryCode) ?? new Set(),
         payrollRules: rules.get(countryCode) ?? DEFAULT_PAYROLL_RULES,
+        weeklyHours: weeklyHoursOn(weeklyHours.get(countryCode) ?? [], record.week_start_date),
       }),
     );
   }

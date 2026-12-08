@@ -294,6 +294,21 @@ type AssignmentRateChangesRow = {
   created_at: string;
 };
 
+type PayrollWeeklyHoursRow = {
+  id: number;
+  country_code: string;
+  effective_from: string;
+  weekly_hours: number;
+  created_by: number | null;
+  created_at: string;
+};
+
+type PayrollLegalWeeklyHoursRow = {
+  country_code: string;
+  effective_from: string;
+  weekly_hours: number;
+};
+
 type TimesheetPayRow = {
   timesheet_id: number;
   currency: string;
@@ -618,6 +633,18 @@ export type Database = {
           ForeignKey<'assignment_id', 'PROJECT_ASSIGNMENTS'>,
           ForeignKey<'created_by', 'USERS'>,
         ];
+      };
+      PAYROLL_WEEKLY_HOURS: {
+        Row: PayrollWeeklyHoursRow;
+        Insert: InsertOf<PayrollWeeklyHoursRow, 'created_by' | 'created_at'>;
+        Update: Partial<PayrollWeeklyHoursRow>;
+        Relationships: [ForeignKey<'created_by', 'USERS'>];
+      };
+      PAYROLL_LEGAL_WEEKLY_HOURS: {
+        Row: PayrollLegalWeeklyHoursRow;
+        Insert: PayrollLegalWeeklyHoursRow;
+        Update: Partial<PayrollLegalWeeklyHoursRow>;
+        Relationships: [];
       };
       TIMESHEET_PAY: {
         Row: TimesheetPayRow;
