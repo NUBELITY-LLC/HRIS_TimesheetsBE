@@ -3304,3 +3304,247 @@ begin
   end loop;
 end;
 $$;
+
+create or replace function public.fn_reassign_approver(
+  p_from_user_id bigint,
+  p_to_user_id   bigint,
+  p_apply        boolean default false,
+  p_actor_id     bigint  default null
+) returns jsonb
+language plpgsql
+as $$
+declare
+  v_from       public."USERS";
+  v_to         public."USERS";
+  v_conflicts  jsonb;
+  v_pending    jsonb;
+  v_flows      jsonb;
+  v_managed    jsonb;
+  v_clients    jsonb;
+  v_row        record;
+  v_project    record;
+  v_before     jsonb;
+  v_after      jsonb;
+  v_notified   integer := 0;
+begin
+  if p_from_user_id is null or p_to_user_id is null then
+    raise exception 'APPROVER_REQUIRED';
+  end if;
+
+  if p_from_user_id = p_to_user_id then
+    raise exception 'SAME_APPROVER';
+  end if;
+
+  select * into v_from from public."USERS" where id = p_from_user_id;
+  if not found then
+    raise exception 'FROM_USER_NOT_FOUND:%', p_from_user_id;
+  end if;
+
+  select * into v_to from public."USERS" where id = p_to_user_id;
+  if not found then
+    raise exception 'TO_USER_NOT_FOUND:%', p_to_user_id;
+  end if;
+
+  if not v_to.is_active then
+    raise exception 'TO_USER_INACTIVE:%', v_to.user_name;
+  end if;
+
+  if not exists (
+    select 1 from public."USER_PERMISSIONS"
+     where user_id = p_to_user_id and permission_code = 'TIMESHEETS_APPROVE'
+  ) then
+    raise exception 'TO_USER_WITHOUT_APPROVE_PERMISSION:%', v_to.user_name;
+  end if;
+
+  select coalesce(jsonb_agg(p.project_name order by p.project_name), '[]'::jsonb)
+    into v_conflicts
+    from public."PROJECTS" p
+   where p.status = 'ACTIVE'
+     and exists (
+       select 1 from public."PROJECT_APPROVAL_STEPS" s
+        where s.project_id = p.id and s.approver_type = 'USER' and s.user_id = p_from_user_id
+     )
+     and exists (
+       select 1 from public."PROJECT_APPROVAL_STEPS" s
+        where s.project_id = p.id and s.approver_type = 'USER' and s.user_id = p_to_user_id
+     );
+
+  if jsonb_array_length(v_conflicts) > 0 then
+    raise exception 'TO_USER_ALREADY_IN_FLOW:%', v_conflicts::text;
+  end if;
+
+  select coalesce(jsonb_agg(t.submission_code order by t.submission_code), '[]'::jsonb)
+    into v_conflicts
+    from public."TIMESHEETS" t
+   where t.status in ('SUBMITTED', 'IN_REVIEW')
+     and exists (
+       select 1 from public."TIMESHEET_APPROVALS" ap
+        where ap.timesheet_id = t.id and ap.cycle_no = t.cycle_no and ap.status = 'PENDING'
+          and ap.approver_type = 'USER' and ap.approver_id = p_from_user_id
+     )
+     and exists (
+       select 1 from public."TIMESHEET_APPROVALS" ap
+        where ap.timesheet_id = t.id and ap.cycle_no = t.cycle_no
+          and ap.approver_type = 'USER' and ap.approver_id = p_to_user_id
+     );
+
+  if jsonb_array_length(v_conflicts) > 0 then
+    raise exception 'TO_USER_ALREADY_IN_TIMESHEET:%', v_conflicts::text;
+  end if;
+
+  select coalesce(jsonb_agg(jsonb_build_object(
+           'approvalId', ap.id,
+           'timesheet', t.submission_code,
+           'consultant', u.full_name,
+           'project', p.project_name,
+           'weekStart', t.week_start_date,
+           'seq', ap.seq,
+           'isCurrentStep', ap.seq = t.current_seq
+         ) order by p.project_name, t.week_start_date, ap.seq), '[]'::jsonb)
+    into v_pending
+    from public."TIMESHEET_APPROVALS" ap
+    join public."TIMESHEETS" t          on t.id = ap.timesheet_id
+    join public."PROJECT_ASSIGNMENTS" a on a.id = t.assignment_id
+    join public."USERS" u               on u.id = a.consultant_id
+    join public."PROJECTS" p            on p.id = a.project_id
+   where ap.status = 'PENDING'
+     and ap.approver_type = 'USER'
+     and ap.approver_id = p_from_user_id
+     and ap.cycle_no = t.cycle_no
+     and t.status in ('SUBMITTED', 'IN_REVIEW');
+
+  select coalesce(jsonb_agg(jsonb_build_object(
+           'project', p.project_name,
+           'seq', s.seq
+         ) order by p.project_name, s.seq), '[]'::jsonb)
+    into v_flows
+    from public."PROJECT_APPROVAL_STEPS" s
+    join public."PROJECTS" p on p.id = s.project_id
+   where s.approver_type = 'USER'
+     and s.user_id = p_from_user_id
+     and p.status = 'ACTIVE';
+
+  select coalesce(jsonb_agg(p.project_name order by p.project_name), '[]'::jsonb)
+    into v_managed
+    from public."PROJECTS" p
+   where p.manager_id = p_from_user_id
+     and p.status = 'ACTIVE';
+
+  select coalesce(jsonb_agg(c.client_name order by c.client_name), '[]'::jsonb)
+    into v_clients
+    from public."CLIENTS" c
+   where c.user_id = p_from_user_id;
+
+  if not coalesce(p_apply, false) then
+    return jsonb_build_object(
+      'applied', false,
+      'from', v_from.full_name,
+      'to', v_to.full_name,
+      'pendingApprovals', v_pending,
+      'approvalFlows', v_flows,
+      'managedProjects', v_managed,
+      'linkedProjectDirectors', v_clients
+    );
+  end if;
+
+  for v_row in
+    select ap.id, ap.seq, ap.timesheet_id, ap.cycle_no, ap.approver_name,
+           t.current_seq, t.submission_code, t.week_start_date, t.total_hours
+      from public."TIMESHEET_APPROVALS" ap
+      join public."TIMESHEETS" t on t.id = ap.timesheet_id
+     where ap.status = 'PENDING'
+       and ap.approver_type = 'USER'
+       and ap.approver_id = p_from_user_id
+       and ap.cycle_no = t.cycle_no
+       and t.status in ('SUBMITTED', 'IN_REVIEW')
+     for update of ap
+  loop
+    update public."TIMESHEET_APPROVALS"
+       set approver_id   = p_to_user_id,
+           approver_name = v_to.full_name
+     where id = v_row.id;
+
+    perform public.fn_opt_log_write(jsonb_build_object(
+      'category', 'WORKFLOW',
+      'action', 'APPROVER_REASSIGNED',
+      'entityType', 'TIMESHEET',
+      'entityId', v_row.timesheet_id,
+      'timesheetId', v_row.timesheet_id,
+      'actorId', p_actor_id,
+      'changes', jsonb_build_object(
+        'approver', jsonb_build_object('from', v_from.full_name, 'to', v_to.full_name)
+      ),
+      'metadata', jsonb_build_object(
+        'approvalId', v_row.id,
+        'seq', v_row.seq,
+        'cycleNo', v_row.cycle_no,
+        'fromUserId', p_from_user_id,
+        'toUserId', p_to_user_id
+      )
+    ));
+
+    if v_row.seq = v_row.current_seq then
+      insert into public."NOTIFICATIONS" (user_id, timesheet_id, kind, title, body)
+      values (
+        p_to_user_id,
+        v_row.timesheet_id,
+        'REVIEW_REQUESTED',
+        'Timesheet ' || v_row.submission_code || ' pendiente de tu revision',
+        'Semana del ' || to_char(v_row.week_start_date, 'DD/MM/YYYY')
+          || ' con ' || trim(trailing '.' from trim(to_char(v_row.total_hours, 'FM9990.99')))
+          || ' horas.'
+      );
+      v_notified := v_notified + 1;
+    end if;
+  end loop;
+
+  for v_project in
+    select p.id, p.project_name
+      from public."PROJECTS" p
+     where p.status = 'ACTIVE'
+       and exists (
+         select 1 from public."PROJECT_APPROVAL_STEPS" s
+          where s.project_id = p.id and s.approver_type = 'USER' and s.user_id = p_from_user_id
+       )
+     for update of p
+  loop
+    v_before := public.fn_opt_log_approval_flow(v_project.id);
+
+    update public."PROJECT_APPROVAL_STEPS"
+       set user_id       = p_to_user_id,
+           approver_name = v_to.full_name
+     where project_id = v_project.id
+       and approver_type = 'USER'
+       and user_id = p_from_user_id;
+
+    v_after := public.fn_opt_log_approval_flow(v_project.id);
+
+    perform public.fn_opt_log_write(jsonb_build_object(
+      'category', 'CATALOG',
+      'action', 'APPROVAL_FLOW_UPDATED',
+      'entityType', 'PROJECT',
+      'entityId', v_project.id,
+      'entityLabel', v_project.project_name,
+      'projectId', v_project.id,
+      'actorId', p_actor_id,
+      'changes', jsonb_build_object('approval_flow', jsonb_build_object('from', v_before, 'to', v_after))
+    ));
+  end loop;
+
+  update public."PROJECTS"
+     set manager_id = p_to_user_id
+   where manager_id = p_from_user_id
+     and status = 'ACTIVE';
+
+  return jsonb_build_object(
+    'applied', true,
+    'from', v_from.full_name,
+    'to', v_to.full_name,
+    'pendingApprovals', v_pending,
+    'notified', v_notified,
+    'approvalFlows', v_flows,
+    'managedProjects', v_managed,
+    'linkedProjectDirectors', v_clients
+  );
+end;
+$$;

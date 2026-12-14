@@ -1,7 +1,7 @@
 import { ApiError } from '../../utils/ApiError.js';
 import { ROLE_CONSULTANT, ROLE_EMPLOYEE, ROLE_MANAGER } from '../../utils/roles.js';
 import { payForTimesheets } from '../payroll/pay.service.js';
-import type { PayBreakdown, PayLine } from '../payroll/pay.rules.js';
+import type { PayBreakdown, PayBucket, PayLine } from '../payroll/pay.rules.js';
 import { hoursToMinutes, minutesToHours } from '../timesheets/timesheets.rules.js';
 import type { TimesheetStatus } from '../../types/database.types.js';
 import type { ExportedFile } from '../timesheets/timesheets.export.js';
@@ -45,7 +45,7 @@ export type ReportActivityView = {
   holidayRest: boolean;
 };
 
-export type ReportEntryView = {
+export type ReportEntryBase = {
   timesheetId: number;
   submissionCode: string | null;
   status: TimesheetStatus;
@@ -57,19 +57,30 @@ export type ReportEntryView = {
   client: { id: number; name: string } | null;
   company: { id: number; name: string } | null;
   assignmentCode: string | null;
+  regularMinutes: number;
+  overtimeMinutes: number;
+  activities: ReportActivityView[];
+};
+
+export type ReportEntryPay = {
   payRate: number;
   hourlyRate: number;
   currency: string;
   amount: number;
   lines: PayLine[];
-  activities: ReportActivityView[];
 };
+
+export type ReportEntryWithPay = ReportEntryBase & ReportEntryPay;
+
+export type ReportEntryView = ReportEntryBase & Partial<ReportEntryPay>;
 
 export type ReportDayView = {
   date: string;
   minutes: number;
   hours: number;
-  amount: number;
+  regularMinutes: number;
+  overtimeMinutes: number;
+  amount?: number;
   entries: ReportEntryView[];
 };
 
@@ -81,6 +92,8 @@ export type CompanyPersonView = {
   jobTitle: string | null;
   minutes: number;
   hours: number;
+  regularMinutes: number;
+  overtimeMinutes: number;
   workedDays: number;
   hourlyRates: number[];
   totals: ReportTotalView[];
@@ -94,6 +107,8 @@ export type CompanyProjectView = {
   clientName: string;
   minutes: number;
   hours: number;
+  regularMinutes: number;
+  overtimeMinutes: number;
   totals: ReportTotalView[];
   people: CompanyPersonView[];
 };
@@ -102,6 +117,8 @@ export type CompanyDayView = {
   date: string;
   minutes: number;
   hours: number;
+  regularMinutes: number;
+  overtimeMinutes: number;
   totals: ReportTotalView[];
 };
 
@@ -112,8 +129,11 @@ export type CompanyReportView = {
   rangeDays: number;
   totalMinutes: number;
   totalHours: number;
+  regularMinutes: number;
+  overtimeMinutes: number;
   peopleCount: number;
   projectCount: number;
+  includesPay: boolean;
   totals: ReportTotalView[];
   days: CompanyDayView[];
   projects: CompanyProjectView[];
@@ -150,9 +170,23 @@ export type HoursReportView = {
   workedDays: number;
   totalMinutes: number;
   totalHours: number;
+  regularMinutes: number;
+  overtimeMinutes: number;
+  includesPay: boolean;
   totals: ReportTotalView[];
   days: ReportDayView[];
 };
+
+export type HoursReportOptions = { includePay: boolean };
+
+const OVERTIME_BUCKETS: ReadonlySet<PayBucket> = new Set(['OVERTIME', 'OVERTIME_TRIPLE']);
+
+function overtimeOf(lines: PayLine[]): number {
+  return lines.reduce(
+    (total, line) => (OVERTIME_BUCKETS.has(line.bucket) ? total + line.minutes : total),
+    0,
+  );
+}
 
 function toPersonView(record: repository.PersonRecord): PersonView {
   return {
@@ -233,7 +267,7 @@ export async function listScopes(): Promise<ReportScopesView> {
 function toEntryView(
   record: repository.ReportDayRecord,
   pay: PayBreakdown | undefined,
-): ReportEntryView | null {
+): ReportEntryWithPay | null {
   const timesheet = record.timesheet;
   if (!timesheet) return null;
 
@@ -243,6 +277,8 @@ function toEntryView(
   const hours = minutesToHours(minutes);
   const payRate = Number(assignment?.pay_rate ?? 0);
   const dayPay = pay?.days.find((day) => day.date === record.work_date);
+  const lines = dayPay?.lines ?? [];
+  const overtimeMinutes = Math.min(minutes, overtimeOf(lines));
 
   return {
     timesheetId: timesheet.id,
@@ -262,11 +298,13 @@ function toEntryView(
       ? { id: project.client.company.id, name: project.client.company.trade_name }
       : null,
     assignmentCode: assignment?.assignment_code ?? null,
+    regularMinutes: minutes - overtimeMinutes,
+    overtimeMinutes,
     payRate,
     hourlyRate: dayPay?.hourlyRate ?? pay?.hourlyRate ?? 0,
     currency: assignment?.currency ?? '',
     amount: dayPay?.amount ?? 0,
-    lines: dayPay?.lines ?? [],
+    lines,
     activities: (record.activities ?? [])
       .slice()
       .sort((left, right) => left.line_no - right.line_no)
@@ -283,7 +321,30 @@ function toEntryView(
   };
 }
 
-export async function getHoursReport(query: HoursReportQuery): Promise<HoursReportView> {
+type DayTally = {
+  minutes: number;
+  regular: number;
+  overtime: number;
+  amount: number;
+  entries: ReportEntryWithPay[];
+};
+
+function withoutPay(entry: ReportEntryWithPay): ReportEntryView {
+  const {
+    payRate: _payRate,
+    hourlyRate: _hourlyRate,
+    currency: _currency,
+    amount: _amount,
+    lines: _lines,
+    ...rest
+  } = entry;
+  return rest;
+}
+
+export async function getHoursReport(
+  query: HoursReportQuery,
+  options: HoursReportOptions,
+): Promise<HoursReportView> {
   const person = await repository.findPersonById(query.userId);
 
   if (!person || !REPORTABLE_ROLE_CODES.includes(person.role?.code ?? '')) {
@@ -302,51 +363,46 @@ export async function getHoursReport(query: HoursReportQuery): Promise<HoursRepo
   const pay = await payForTimesheets(
     records.flatMap((record) => (record.timesheet ? [record.timesheet.id] : [])),
   );
-  const byDate = new Map<string, ReportDayView>();
+  const byDate = new Map<string, DayTally>();
+  const byCurrency = new Map<string, number>();
 
   for (const record of records) {
     const entry = toEntryView(record, record.timesheet ? pay.get(record.timesheet.id) : undefined);
     if (!entry) continue;
 
     const day = byDate.get(record.work_date) ?? {
-      date: record.work_date,
       minutes: 0,
-      hours: 0,
+      regular: 0,
+      overtime: 0,
       amount: 0,
       entries: [],
     };
 
     day.minutes += entry.minutes;
+    day.regular += entry.regularMinutes;
+    day.overtime += entry.overtimeMinutes;
     day.amount += entry.amount;
     day.entries.push(entry);
     byDate.set(record.work_date, day);
+    addAmount(byCurrency, entry.currency, entry.amount);
   }
 
-  const days = [...byDate.values()]
-    .map((day) => ({
-      ...day,
+  const { includePay } = options;
+  const days: ReportDayView[] = [...byDate.entries()]
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([date, day]) => ({
+      date,
+      minutes: day.minutes,
       hours: minutesToHours(day.minutes),
-      amount: Number(day.amount.toFixed(2)),
-    }))
-    .sort((left, right) => left.date.localeCompare(right.date));
+      regularMinutes: day.regular,
+      overtimeMinutes: day.overtime,
+      ...(includePay ? { amount: Number(day.amount.toFixed(2)) } : {}),
+      entries: includePay ? day.entries : day.entries.map(withoutPay),
+    }));
 
-  const totalMinutes = days.reduce((total, day) => total + day.minutes, 0);
-
-  const byCurrency = new Map<string, number>();
-
-  for (const day of days) {
-    for (const entry of day.entries) {
-      if (!entry.currency) continue;
-      byCurrency.set(
-        entry.currency,
-        (byCurrency.get(entry.currency) ?? 0) + entry.amount,
-      );
-    }
-  }
-
-  const totals = [...byCurrency.entries()]
-    .map(([currency, amount]) => ({ currency, amount: Number(amount.toFixed(2)) }))
-    .sort((left, right) => left.currency.localeCompare(right.currency));
+  const sum = (pick: (day: ReportDayView) => number) =>
+    days.reduce((total, day) => total + pick(day), 0);
+  const totalMinutes = sum((day) => day.minutes);
 
   return {
     person: toPersonView(person),
@@ -356,7 +412,10 @@ export async function getHoursReport(query: HoursReportQuery): Promise<HoursRepo
     workedDays: days.length,
     totalMinutes,
     totalHours: minutesToHours(totalMinutes),
-    totals,
+    regularMinutes: sum((day) => day.regularMinutes),
+    overtimeMinutes: sum((day) => day.overtimeMinutes),
+    includesPay: includePay,
+    totals: includePay ? toTotals(byCurrency) : [],
     days,
   };
 }
@@ -391,6 +450,7 @@ type PersonAccumulator = {
   fullName: string;
   jobTitle: string | null;
   minutes: number;
+  overtime: number;
   dates: Set<string>;
   rates: Set<number>;
   totals: Map<string, number>;
@@ -403,11 +463,21 @@ type ProjectAccumulator = {
   isClosed: boolean;
   clientName: string;
   minutes: number;
+  overtime: number;
   totals: Map<string, number>;
   people: Map<number, PersonAccumulator>;
 };
 
-type DayAccumulator = { minutes: number; totals: Map<string, number> };
+type DayAccumulator = { minutes: number; overtime: number; totals: Map<string, number> };
+
+function splitHours(minutes: number, overtime: number) {
+  return {
+    minutes,
+    hours: minutesToHours(minutes),
+    regularMinutes: minutes - overtime,
+    overtimeMinutes: overtime,
+  };
+}
 
 function newPersonAccumulator(consultant: {
   id: number;
@@ -419,6 +489,7 @@ function newPersonAccumulator(consultant: {
     fullName: consultant.full_name,
     jobTitle: consultant.job_title,
     minutes: 0,
+    overtime: 0,
     dates: new Set(),
     rates: new Set(),
     totals: new Map(),
@@ -434,8 +505,7 @@ function toCompanyPeople(people: Iterable<PersonAccumulator>): CompanyPersonView
       id: person.id,
       fullName: person.fullName,
       jobTitle: person.jobTitle,
-      minutes: person.minutes,
-      hours: minutesToHours(person.minutes),
+      ...splitHours(person.minutes, person.overtime),
       workedDays: person.dates.size,
       hourlyRates: [...person.rates].sort((left, right) => left - right),
       totals: toTotals(person.totals),
@@ -451,17 +521,47 @@ export type CompanyEntry = {
   consultantName: string;
   status: TimesheetStatus;
   minutes: number;
-  hourlyRate: number;
-  currency: string;
-  amount: number;
+  regularMinutes: number;
+  overtimeMinutes: number;
+  hourlyRate?: number;
+  currency?: string;
+  amount?: number;
 };
 
-export async function getCompanyReport(query: CompanyReportQuery): Promise<CompanyReportView> {
-  return (await buildCompanyReport(query)).report;
+function companyPeopleWithoutPay(people: CompanyPersonView[]): CompanyPersonView[] {
+  return people.map((person) => ({ ...person, hourlyRates: [], totals: [] }));
+}
+
+function companyReportWithoutPay(report: CompanyReportView): CompanyReportView {
+  return {
+    ...report,
+    includesPay: false,
+    totals: [],
+    days: report.days.map((day) => ({ ...day, totals: [] })),
+    projects: report.projects.map((project) => ({
+      ...project,
+      totals: [],
+      people: companyPeopleWithoutPay(project.people),
+    })),
+    people: companyPeopleWithoutPay(report.people),
+  };
+}
+
+function companyEntryWithoutPay(entry: CompanyEntry): CompanyEntry {
+  const { hourlyRate: _hourlyRate, currency: _currency, amount: _amount, ...rest } = entry;
+  return rest;
+}
+
+export async function getCompanyReport(
+  query: CompanyReportQuery,
+  options: HoursReportOptions,
+): Promise<CompanyReportView> {
+  return (await buildCompanyReport(query, options)).report;
 }
 
 export async function buildCompanyReport(
   query: CompanyReportQuery,
+  options: HoursReportOptions,
 ): Promise<{ report: CompanyReportView; entries: CompanyEntry[] }> {
   const company = await repository.findCompanyById(query.companyId);
 
@@ -488,6 +588,7 @@ export async function buildCompanyReport(
   const totals = new Map<string, number>();
   const entries: CompanyEntry[] = [];
   let totalMinutes = 0;
+  let totalOvertime = 0;
 
   for (const record of records) {
     const entry = toEntryView(record, record.timesheet ? pay.get(record.timesheet.id) : undefined);
@@ -511,6 +612,7 @@ export async function buildCompanyReport(
       isClosed: record.timesheet?.assignment?.project?.status === 'CLOSED',
       clientName: entry.client?.name ?? '',
       minutes: 0,
+      overtime: 0,
       totals: new Map(),
       people: new Map(),
     };
@@ -522,17 +624,19 @@ export async function buildCompanyReport(
     const companyPerson = people.get(consultant.id) ?? newPersonAccumulator(consultant);
     people.set(companyPerson.id, companyPerson);
 
-    const day = days.get(record.work_date) ?? { minutes: 0, totals: new Map() };
+    const day = days.get(record.work_date) ?? { minutes: 0, overtime: 0, totals: new Map() };
     days.set(record.work_date, day);
 
     for (const target of [person, companyPerson]) {
-      target.minutes += entry.minutes;
       target.dates.add(record.work_date);
       if (entry.hourlyRate) target.rates.add(entry.hourlyRate);
     }
-    project.minutes += entry.minutes;
-    day.minutes += entry.minutes;
+    for (const target of [person, companyPerson, project, day]) {
+      target.minutes += entry.minutes;
+      target.overtime += entry.overtimeMinutes;
+    }
     totalMinutes += entry.minutes;
+    totalOvertime += entry.overtimeMinutes;
 
     for (const target of [
       person.totals,
@@ -553,6 +657,8 @@ export async function buildCompanyReport(
       consultantName: consultant.full_name,
       status: entry.status,
       minutes: entry.minutes,
+      regularMinutes: entry.regularMinutes,
+      overtimeMinutes: entry.overtimeMinutes,
       hourlyRate: entry.hourlyRate,
       currency: entry.currency,
       amount: entry.amount,
@@ -566,15 +672,17 @@ export async function buildCompanyReport(
     rangeDays: rangeDays(query.from, query.to),
     totalMinutes,
     totalHours: minutesToHours(totalMinutes),
+    regularMinutes: totalMinutes - totalOvertime,
+    overtimeMinutes: totalOvertime,
     peopleCount: people.size,
     projectCount: projects.size,
+    includesPay: true,
     totals: toTotals(totals),
     days: [...days.entries()]
       .sort(([left], [right]) => left.localeCompare(right))
       .map(([date, value]) => ({
         date,
-        minutes: value.minutes,
-        hours: minutesToHours(value.minutes),
+        ...splitHours(value.minutes, value.overtime),
         totals: toTotals(value.totals),
       })),
     projects: [...projects.values()]
@@ -585,8 +693,7 @@ export async function buildCompanyReport(
         code: project.code,
         isClosed: project.isClosed,
         clientName: project.clientName,
-        minutes: project.minutes,
-        hours: minutesToHours(project.minutes),
+        ...splitHours(project.minutes, project.overtime),
         totals: toTotals(project.totals),
         people: toCompanyPeople(project.people.values()),
       })),
@@ -608,11 +715,19 @@ export async function buildCompanyReport(
       left.consultantName.localeCompare(right.consultantName),
   );
 
-  return { report, entries };
+  if (options.includePay) return { report, entries };
+
+  return {
+    report: companyReportWithoutPay(report),
+    entries: entries.map(companyEntryWithoutPay),
+  };
 }
 
-export async function exportHoursReport(query: HoursExportQuery): Promise<ExportedFile> {
-  const [report, scopes] = await Promise.all([getHoursReport(query), listScopes()]);
+export async function exportHoursReport(
+  query: HoursExportQuery,
+  options: HoursReportOptions,
+): Promise<ExportedFile> {
+  const [report, scopes] = await Promise.all([getHoursReport(query, options), listScopes()]);
 
   const file = await renderHoursReport(
     report,
@@ -633,8 +748,11 @@ export async function exportHoursReport(query: HoursExportQuery): Promise<Export
   };
 }
 
-export async function exportCompanyReport(query: CompanyExportQuery): Promise<ExportedFile> {
-  const { report, entries } = await buildCompanyReport(query);
+export async function exportCompanyReport(
+  query: CompanyExportQuery,
+  options: HoursReportOptions,
+): Promise<ExportedFile> {
+  const { report, entries } = await buildCompanyReport(query, options);
 
   const file = await renderCompanyReport(
     report,
