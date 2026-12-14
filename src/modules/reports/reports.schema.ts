@@ -47,12 +47,18 @@ function withValidRange<T extends z.ZodType<{ from: string; to: string }>>(schem
     });
 }
 
+const flagOn = z
+  .enum(['0', '1'])
+  .default('1')
+  .transform((value) => value === '1');
+
 export const hoursReportQuerySchema = withValidRange(
   z.object({
     userId: positiveId,
     from: isoDate,
     to: isoDate,
     ...scopeFields,
+    amounts: flagOn,
   }),
 );
 
@@ -63,6 +69,7 @@ export const companyReportQuerySchema = withValidRange(
     to: isoDate,
     projectId: positiveId.optional(),
     userId: positiveId.optional(),
+    amounts: flagOn,
   }),
 );
 
@@ -83,6 +90,7 @@ export const hoursExportQuerySchema = withValidRange(
     from: isoDate,
     to: isoDate,
     ...scopeFields,
+    amounts: flagOn,
     activities: flag,
     ...formatField,
   }),
@@ -95,6 +103,7 @@ export const companyExportQuerySchema = withValidRange(
     to: isoDate,
     projectId: positiveId.optional(),
     userId: positiveId.optional(),
+    amounts: flagOn,
     byProject: flag,
     byPerson: flag,
     groupBy: z.enum(PERIOD_GROUPS).default('fortnight'),

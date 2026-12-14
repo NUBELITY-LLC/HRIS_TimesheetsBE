@@ -527,18 +527,25 @@ export function renderHoursReport(
     day.entries.map((entry) => ({ date: day.date, entry })),
   );
 
+  const pay = report.includesPay;
   const columns: Column[] = [
     { header: 'Date', kind: 'date', width: 13, pdfWidth: 56 },
-    { header: 'Company', kind: 'text', width: 22, pdfWidth: 80 },
+    { header: 'Company', kind: 'text', width: 22, pdfWidth: pay ? 70 : 80 },
     { header: 'Client', kind: 'text', width: 22, pdfWidth: -1 },
     { header: 'Project', kind: 'text', width: 26, pdfWidth: 0 },
     { header: 'Project code', kind: 'text', width: 14, pdfWidth: -1 },
-    { header: 'Assignment ID', kind: 'text', width: 22, pdfWidth: 90 },
-    { header: 'Submission', kind: 'text', width: 22, pdfWidth: 95 },
+    { header: 'Assignment ID', kind: 'text', width: 22, pdfWidth: pay ? 80 : 90 },
+    { header: 'Submission', kind: 'text', width: 22, pdfWidth: pay ? 85 : 95 },
     { header: 'Status', kind: 'text', width: 12, pdfWidth: 60 },
     { header: 'Hours', kind: 'hours', width: 10, pdfWidth: 40, sum: true },
-    { header: 'Hourly rate', kind: 'money', width: 16, pdfWidth: 70 },
-    { header: 'Amount', kind: 'money', width: 16, pdfWidth: 75, sum: true },
+    { header: 'Regular', kind: 'hours', width: 10, pdfWidth: 44, sum: true },
+    { header: 'Overtime', kind: 'hours', width: 10, pdfWidth: 44, sum: true },
+    ...(pay
+      ? ([
+          { header: 'Hourly rate', kind: 'money', width: 16, pdfWidth: 62 },
+          { header: 'Amount', kind: 'money', width: 16, pdfWidth: 70, sum: true },
+        ] satisfies Column[])
+      : []),
   ];
 
   const rows: CellValue[][] = entries.map(({ date, entry }) => [
@@ -551,8 +558,14 @@ export function renderHoursReport(
     entry.submissionCode ?? '',
     STATUS_LABELS[entry.status] ?? entry.status,
     entry.minutes,
-    money(entry.hourlyRate, entry.currency),
-    money(entry.amount, entry.currency),
+    entry.regularMinutes,
+    entry.overtimeMinutes,
+    ...(pay
+      ? [
+          money(entry.hourlyRate ?? 0, entry.currency ?? ''),
+          money(entry.amount ?? 0, entry.currency ?? ''),
+        ]
+      : []),
   ]);
 
   const name = report.person.fullName;
@@ -613,8 +626,10 @@ export function renderHoursReport(
         ['Company', scope.companyName ?? 'All companies'],
         ['Project', scope.projectName ?? 'All projects'],
         ['Hours worked', formatHours(report.totalMinutes)],
+        ['Regular hours', formatHours(report.regularMinutes)],
+        ['Overtime hours', formatHours(report.overtimeMinutes)],
         ['Days with hours', String(report.workedDays)],
-        ['Total amount', totalsLabel(report.totals)],
+        ...(pay ? ([['Total amount', totalsLabel(report.totals)]] satisfies [string, string][]) : []),
       ],
       sections,
       fileName: `hours-report-${slug(name)}-${report.from}_${report.to}`,
@@ -682,8 +697,16 @@ export function renderCompanyReport(
   options: CompanyExportOptions,
   format: ExportFormat,
 ): Promise<ExportedFile> {
+  const pay = report.includesPay;
   const currencies = report.totals;
   const sections: Section[] = [];
+  const amounts = (pdfWidth: number): Column[] => (pay ? amountColumns(currencies, pdfWidth) : []);
+  const amountsOf = (totals: ReportTotalView[]): Money[] =>
+    pay ? amountCells(totals, currencies) : [];
+  const splitColumns = (pdfWidth: number): Column[] => [
+    { header: 'Regular', kind: 'hours', width: 12, pdfWidth, sum: true },
+    { header: 'Overtime', kind: 'hours', width: 12, pdfWidth, sum: true },
+  ];
 
   const periodRows: CellValue[][] = periodsInRange(report.from, report.to, options.groupBy).map(
     (period) => {
@@ -700,12 +723,13 @@ export function renderCompanyReport(
         period.from,
         period.to,
         days.reduce((total, day) => total + day.minutes, 0),
-        ...amountCells(
+        days.reduce((total, day) => total + day.regularMinutes, 0),
+        days.reduce((total, day) => total + day.overtimeMinutes, 0),
+        ...amountsOf(
           [...totals.entries()].map(([currency, amount]) => ({
             currency,
             amount: Math.round(amount * 100) / 100,
           })),
-          currencies,
         ),
       ];
     },
@@ -719,7 +743,8 @@ export function renderCompanyReport(
       { header: 'From', kind: 'date', width: 13, pdfWidth: 80 },
       { header: 'To', kind: 'date', width: 13, pdfWidth: 80 },
       { header: 'Hours', kind: 'hours', width: 12, pdfWidth: 70, sum: true },
-      ...amountColumns(currencies, 110),
+      ...splitColumns(70),
+      ...amounts(110),
     ],
     rows: periodRows,
     pdf: true,
@@ -735,7 +760,8 @@ export function renderCompanyReport(
         { header: 'Client', kind: 'text', width: 28, pdfWidth: 160 },
         { header: 'Status', kind: 'text', width: 12, pdfWidth: 60 },
         { header: 'Hours', kind: 'hours', width: 12, pdfWidth: 60, sum: true },
-        ...amountColumns(currencies, 100),
+        ...splitColumns(55),
+        ...amounts(100),
       ],
       rows: report.projects.map((project) => [
         project.name,
@@ -743,7 +769,9 @@ export function renderCompanyReport(
         project.clientName,
         project.isClosed ? 'Closed' : 'Active',
         project.minutes,
-        ...amountCells(project.totals, currencies),
+        project.regularMinutes,
+        project.overtimeMinutes,
+        ...amountsOf(project.totals),
       ]),
       pdf: true,
     });
@@ -758,16 +786,23 @@ export function renderCompanyReport(
         { header: 'Job title', kind: 'text', width: 24, pdfWidth: 130 },
         { header: 'Days with hours', kind: 'number', width: 14, pdfWidth: 70 },
         { header: 'Hours', kind: 'hours', width: 12, pdfWidth: 60, sum: true },
-        { header: 'Hourly rate', kind: 'text', width: 22, pdfWidth: 110 },
-        ...amountColumns(currencies, 100),
+        ...splitColumns(55),
+        ...(pay
+          ? ([
+              { header: 'Hourly rate', kind: 'text', width: 22, pdfWidth: 110 },
+            ] satisfies Column[])
+          : []),
+        ...amounts(100),
       ],
       rows: report.people.map((person) => [
         person.fullName,
         person.jobTitle ?? '',
         person.workedDays,
         person.minutes,
-        ratesLabel(person),
-        ...amountCells(person.totals, currencies),
+        person.regularMinutes,
+        person.overtimeMinutes,
+        ...(pay ? [ratesLabel(person)] : []),
+        ...amountsOf(person.totals),
       ]),
       pdf: true,
     });
@@ -785,8 +820,13 @@ export function renderCompanyReport(
       { header: 'Assignment ID', kind: 'text', width: 22, pdfWidth: -1 },
       { header: 'Status', kind: 'text', width: 12, pdfWidth: -1 },
       { header: 'Hours', kind: 'hours', width: 10, pdfWidth: -1, sum: true },
-      { header: 'Hourly rate', kind: 'money', width: 16, pdfWidth: -1 },
-      { header: 'Amount', kind: 'money', width: 16, pdfWidth: -1, sum: true },
+      ...splitColumns(-1),
+      ...(pay
+        ? ([
+            { header: 'Hourly rate', kind: 'money', width: 16, pdfWidth: -1 },
+            { header: 'Amount', kind: 'money', width: 16, pdfWidth: -1, sum: true },
+          ] satisfies Column[])
+        : []),
     ],
     rows: entries.map((entry) => [
       entry.date,
@@ -797,8 +837,14 @@ export function renderCompanyReport(
       entry.assignmentCode ?? '',
       STATUS_LABELS[entry.status] ?? entry.status,
       entry.minutes,
-      money(entry.hourlyRate, entry.currency),
-      money(entry.amount, entry.currency),
+      entry.regularMinutes,
+      entry.overtimeMinutes,
+      ...(pay
+        ? [
+            money(entry.hourlyRate ?? 0, entry.currency ?? ''),
+            money(entry.amount ?? 0, entry.currency ?? ''),
+          ]
+        : []),
     ]),
     pdf: false,
   });
@@ -816,7 +862,9 @@ export function renderCompanyReport(
           ? ([['Collaborator', options.personName]] as [string, string][])
           : []),
         ['Hours worked', formatHours(report.totalMinutes)],
-        ['Total amount', totalsLabel(report.totals)],
+        ['Regular hours', formatHours(report.regularMinutes)],
+        ['Overtime hours', formatHours(report.overtimeMinutes)],
+        ...(pay ? ([['Total amount', totalsLabel(report.totals)]] satisfies [string, string][]) : []),
         ['Projects', String(report.projectCount)],
         ['Collaborators', String(report.peopleCount)],
         ['Grouping', GROUP_LABELS[options.groupBy]],
